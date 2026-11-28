@@ -1,0 +1,491 @@
+uniform float4x4 ViewProj;
+uniform texture2d image;
+uniform texture2d curve_lut;
+uniform texture2d hue_lut;
+uniform texture2d input_lut;
+uniform int input_lut_size;
+uniform float3 input_lut_minimum;
+uniform float3 input_lut_range;
+uniform float3 color_gain;
+uniform float contrast;
+uniform float highlights;
+uniform float shadows;
+uniform float whites;
+uniform float blacks;
+uniform float saturation;
+uniform int secondary_mode;
+uniform float3 secondary_center;
+uniform float3 secondary_width;
+uniform float4 secondary_options;
+uniform float3 secondary_shadows;
+uniform float3 secondary_midtones;
+uniform float3 secondary_highlights;
+uniform float4 secondary_correction;
+uniform float2 secondary_texel;
+uniform float4 vignette_options;
+uniform float2 vignette_axes;
+uniform int mask_shape;
+uniform int mask_count;
+uniform float4 mask_bounds;
+uniform float4 mask_options;
+uniform float4 mask_vertices[16];
+sampler_state source_sampler {
+  Filter = Linear;
+  AddressU = Clamp;
+  AddressV = Clamp;
+};
+struct VertData {
+  float4 pos : POSITION;
+  float2 uv : TEXCOORD0;
+};
+VertData VSDefault(VertData vert_in)
+{
+  vert_in.pos = mul(float4(vert_in.pos.xyz, 1.0), ViewProj);
+  return vert_in;
+}
+float4 PSIdentity(VertData vert_in) : TARGET
+{
+  return image.Sample(source_sampler, vert_in.uv);
+}
+technique Draw {
+  pass {
+    vertex_shader = VSDefault(vert_in);
+    pixel_shader = PSIdentity(vert_in);
+  }
+}
+
+float4 PSSwapRedBlue(VertData vert_in) : TARGET
+{
+  return image.Sample(source_sampler, vert_in.uv).bgra;
+}
+technique DrawSwapRedBlue {
+  pass {
+    vertex_shader = VSDefault(vert_in);
+    pixel_shader = PSSwapRedBlue(vert_in);
+  }
+}
+
+float tone_adjust(float value, float amount, float weight)
+{
+  return amount >= 0.0
+    ? value + max(1.0 - value, 0.0) * amount * weight
+    : value * (1.0 + amount * weight);
+}
+
+float3 to_srgb(float3 linear_rgb)
+{
+  return lerp(1.055 * pow(linear_rgb, 1.0 / 2.4) - 0.055,
+              12.92 * linear_rgb, step(linear_rgb, 0.0031308));
+}
+
+float3 from_srgb(float3 rgb)
+{
+  return lerp(pow(max((rgb + 0.055) / 1.055, 0.0), 2.4), rgb / 12.92, step(rgb, 0.04045));
+}
+
+float3 apply_input_lut(float3 linear_rgb)
+{
+  // Input LUTs in this SDR pipeline use display-encoded sRGB coordinates.
+  float3 encoded = to_srgb(linear_rgb);
+  float edge = float(input_lut_size);
+  float3 position = saturate((encoded - input_lut_minimum) / input_lut_range) * (edge - 1.0);
+  float lower = floor(position.b);
+  float upper = min(lower + 1.0, edge - 1.0);
+  float u = (position.r + 0.5) / edge;
+  float lower_v = (position.g + 0.5 + lower * edge) / (edge * edge);
+  float upper_v = (position.g + 0.5 + upper * edge) / (edge * edge);
+  float3 lower_color = input_lut.Sample(source_sampler, float2(u, lower_v)).rgb;
+  float3 upper_color = input_lut.Sample(source_sampler, float2(u, upper_v)).rgb;
+  float3 mapped = saturate(lerp(lower_color, upper_color, frac(position.b)));
+  return from_srgb(mapped);
+}
+
+float4 grade_basic(float3 straight_rgb, float alpha)
+{
+  float3 rgb = straight_rgb * color_gain;
+  float3 weights = float3(0.2126, 0.7152, 0.0722);
+  float luminance = dot(rgb, weights);
+  float tone = sqrt(luminance);
+  float adjusted = max(0.424264 + (tone - 0.424264) * exp2(contrast), 0.0);
+
+  float shadow_weight = 1.0 - smoothstep(0.0, 0.6, tone);
+  float black_weight = 1.0 - smoothstep(0.0, 0.25, tone);
+  float highlight_weight = smoothstep(0.4, 0.95, tone);
+  float white_weight = smoothstep(0.72, 1.0, tone);
+  adjusted = tone_adjust(adjusted, shadows * 0.35, shadow_weight);
+  adjusted = tone_adjust(adjusted, blacks * 0.25, black_weight);
+  adjusted = tone_adjust(adjusted, highlights * 0.35, highlight_weight);
+  adjusted = tone_adjust(adjusted, whites * 0.25, white_weight);
+
+  float graded_luminance = adjusted * adjusted;
+  rgb = luminance > 0.000001 ? rgb * (graded_luminance / luminance) : graded_luminance.xxx;
+  rgb = lerp(graded_luminance.xxx, rgb, 1.0 + saturation);
+  return float4(saturate(rgb) * alpha, alpha);
+}
+float mask_distance(float2 uv)
+{
+  float2 scale = mask_options.zw;
+  if (mask_shape == 3) {
+    float2 p = uv * scale;
+    float nearest = 100000.0;
+    bool inside = false;
+    float2 previous = mask_vertices[mask_count - 1].xy * scale;
+    for (int i = 0; i < 16; ++i) {
+      if (i >= mask_count) break;
+      float2 next = mask_vertices[i].xy * scale;
+      float2 edge = next - previous;
+      float2 ray = p - previous;
+      float t = saturate(dot(ray, edge) / max(dot(edge, edge), 0.00000001));
+      nearest = min(nearest, length(ray - edge * t));
+      if ((previous.y > p.y) != (next.y > p.y)) {
+        float crossing = previous.x + (p.y - previous.y) * edge.x / edge.y;
+        if (p.x < crossing) inside = !inside;
+      }
+      previous = next;
+    }
+    return inside ? -nearest : nearest;
+  }
+
+  float2 center = (mask_bounds.xy + mask_bounds.zw) * 0.5;
+  float2 radius = (mask_bounds.zw - mask_bounds.xy) * scale * 0.5;
+  float2 offset = (uv - center) * scale;
+  if (mask_shape == 2) {
+    // Convert the normalized ellipse radius to distance along the local boundary normal.
+    float radial = length(offset / radius);
+    float gradient = length(offset / (radius * radius));
+    return (radial - 1.0) * radial / max(gradient, 0.000001) - (radial <= 0.000001 ? min(radius.x, radius.y) : 0.0);
+  }
+  float2 edge = abs(offset) - radius;
+  return length(max(edge, 0.0)) + min(max(edge.x, edge.y), 0.0);
+}
+
+float3 rgb_to_hsv(float3 c)
+{
+  float4 K = float4(0.0, -1.0 / 3.0, 2.0 / 3.0, -1.0);
+  float4 p = c.g < c.b ? float4(c.bg, K.wz) : float4(c.gb, K.xy);
+  float4 q = c.r < p.x ? float4(p.xyw, c.r) : float4(c.r, p.yzx);
+  float d = q.x - min(q.w, q.y);
+  float e = 1.0e-10;
+  return float3(abs(q.z + (q.w - q.y) / (6.0 * d + e)), d / (q.x + e), q.x);
+}
+
+float band_weight(float value, float center, float width, float feather)
+{
+  if (width >= 1.0) return 1.0;
+  float lo = max(center - 0.5 * width, 0.0);
+  float hi = min(center + 0.5 * width, 1.0);
+  if (feather <= 0.0) return (value >= lo && value <= hi) ? 1.0 : 0.0;
+  float low = lo <= 0.0 ? 1.0 : smoothstep(lo - feather, lo, value);
+  float high = hi >= 1.0 ? 1.0 : 1.0 - smoothstep(hi, hi + feather, value);
+  return low * high;
+}
+
+float secondary_weight(float3 rgb)
+{
+  float maximum = max(rgb.r, max(rgb.g, rgb.b));
+  float minimum = min(rgb.r, min(rgb.g, rgb.b));
+  float chroma = maximum - minimum;
+  float lightness = (maximum + minimum) * 0.5;
+  float sat = chroma / max(1.0 - abs(2.0 * lightness - 1.0), 0.000001);
+  float feather = secondary_options.x;
+  float hue_weight = 1.0;
+  if (secondary_width.x < 1.0) {
+    float hue = rgb_to_hsv(rgb).x;
+    float delta = abs(frac(hue - secondary_center.x + 0.5) - 0.5);
+    float edge = secondary_width.x * 0.5;
+    hue_weight = feather > 0.0 ? 1.0 - smoothstep(edge, edge + feather, delta) : (delta <= edge ? 1.0 : 0.0);
+    hue_weight *= smoothstep(0.02, 0.08, chroma);
+  }
+  float weight = hue_weight * band_weight(sat, secondary_center.y, secondary_width.y, feather)
+                           * band_weight(lightness, secondary_center.z, secondary_width.z, feather);
+  return secondary_options.y > 0.5 ? 1.0 - weight : weight;
+}
+
+float geometric_weight(float2 uv)
+{
+  if (mask_shape == 0) return 1.0;
+  float distance = mask_distance(uv);
+  float feather = mask_options.x;
+  float weight = feather > 0.0 ? 1.0 - smoothstep(-feather * 0.5, feather * 0.5, distance)
+                               : (distance <= 0.0 ? 1.0 : 0.0);
+  return mask_options.y > 0.5 ? 1.0 - weight : weight;
+}
+
+float secondary_detail(float2 uv, float3 luma_weights)
+{
+  float2 dx = float2(secondary_texel.x, 0.0);
+  float2 dy = float2(0.0, secondary_texel.y);
+  float4 center_sample = image.Sample(source_sampler, uv);
+  float4 neighbors = image.Sample(source_sampler, uv - dx) + image.Sample(source_sampler, uv + dx)
+                     + image.Sample(source_sampler, uv - dy) + image.Sample(source_sampler, uv + dy);
+  // Both samples are premultiplied. Weight the neighborhood by coverage.
+  float center_luma = dot(center_sample.rgb, luma_weights) / max(center_sample.a, 0.000001);
+  float blurred_luma = neighbors.a > 0.000001 ? dot(neighbors.rgb, luma_weights) / neighbors.a : center_luma;
+  return center_luma - blurred_luma;
+}
+
+float4 composite_mask(float4 graded, float2 uv)
+{
+  float geometry = geometric_weight(uv);
+  if (secondary_mode != 0) {
+    float3 straight_rgb = saturate(graded.rgb / max(graded.a, 0.000001));
+    float weight = secondary_weight(to_srgb(straight_rgb));
+    float luminance = dot(straight_rgb, float3(0.2126, 0.7152, 0.0722));
+    if (secondary_mode >= 2) {
+      float matte = graded.a > 0.0 ? weight * geometry : 0.0;
+      if (secondary_mode == 2) return float4(matte, matte, matte, 1.0);
+      return float4(lerp(luminance.xxx, straight_rgb, matte) * graded.a, 1.0);
+    }
+    float3 correction_luma_weights = float3(0.2126, 0.7152, 0.0722);
+    float warm_shift = secondary_correction.x;
+    float magenta_shift = secondary_correction.y;
+    float3 corrected = straight_rgb * exp2(float3(warm_shift + magenta_shift, -magenta_shift, -warm_shift + magenta_shift));
+    float corrected_luma = dot(corrected, correction_luma_weights);
+    if (secondary_correction.z != 0.0) {
+      float luma_root = sqrt(corrected_luma);
+      float contrasted_root = max(0.424264 + (luma_root - 0.424264) * exp2(secondary_correction.z), 0.0);
+      float contrasted_luma = contrasted_root * contrasted_root;
+      corrected = corrected_luma > 0.000001 ? corrected * (contrasted_luma / corrected_luma) : contrasted_luma.xxx;
+      corrected_luma = contrasted_luma;
+    }
+    corrected = lerp(corrected_luma.xxx, corrected, secondary_options.z) * secondary_options.w;
+    float tone_luma = to_srgb(luminance.xxx).x;
+    float weight_shadows = 1.0 - smoothstep(0.10, 0.48, tone_luma);
+    float weight_highlights = smoothstep(0.52, 0.90, tone_luma);
+    float3 tone = secondary_shadows * weight_shadows + secondary_midtones * (1.0 - weight_shadows - weight_highlights)
+                  + secondary_highlights * weight_highlights;
+    // The wheel moves along two chroma axes. Its vertical slider controls exposure separately.
+    float3 tint = float3(tone.x, -0.5 * tone.x + 0.8660254 * tone.y, -0.5 * tone.x - 0.8660254 * tone.y);
+    tint -= dot(tint, float3(0.2126, 0.7152, 0.0722));
+    corrected = corrected * exp2(tone.z) + tint * 0.2;
+    if (secondary_correction.w > 0.0 && weight > 0.0) {
+      corrected += secondary_detail(uv, correction_luma_weights) * secondary_correction.w;
+    }
+    graded.rgb = lerp(graded.rgb, saturate(corrected) * graded.a, weight);
+  }
+  if (vignette_options.x != 0.0) {
+    float roundness = vignette_options.z;
+    float2 wide_axes = vignette_axes.x >= vignette_axes.y ? float2(0.7, 1.0) : float2(1.0, 0.7);
+    float2 axes = roundness >= 0.0 ? lerp(float2(1.0, 1.0), vignette_axes, roundness)
+                                  : lerp(float2(1.0, 1.0), wide_axes, -roundness);
+    float distance_from_center = length((uv * 2.0 - 1.0) * axes);
+    float inner = lerp(0.10, 1.18, vignette_options.y);
+    float outer = inner + lerp(0.001, 0.90, vignette_options.w);
+    float edge_weight = smoothstep(inner, outer, distance_from_center);
+    graded.rgb = min(graded.rgb * exp2(vignette_options.x * edge_weight), graded.a);
+  }
+  if (mask_shape == 0) return graded;
+  return lerp(image.Sample(source_sampler, uv), graded, geometry);
+}
+
+float4 PSComposite(VertData vert_in) : TARGET
+{
+  return composite_mask(PSIdentity(vert_in), vert_in.uv);
+}
+
+technique DrawComposite {
+  pass {
+    vertex_shader = VSDefault(vert_in);
+    pixel_shader = PSComposite(vert_in);
+  }
+}
+
+float4 PSBasic(VertData vert_in) : TARGET
+{
+  float4 color = image.Sample(source_sampler, vert_in.uv);
+  if (color.a <= 0.0) return float4(0.0, 0.0, 0.0, 0.0);
+  return grade_basic(max(color.rgb / color.a, 0.0), color.a);
+}
+
+float4 PSBasicLut(VertData vert_in) : TARGET
+{
+  float4 color = image.Sample(source_sampler, vert_in.uv);
+  if (color.a <= 0.0) return float4(0.0, 0.0, 0.0, 0.0);
+  float3 rgb = apply_input_lut(max(color.rgb / color.a, 0.0));
+  return grade_basic(max(rgb, 0.0), color.a);
+}
+
+float4 PSBasicMasked(VertData vert_in) : TARGET
+{
+  return composite_mask(PSBasic(vert_in), vert_in.uv);
+}
+
+technique DrawBasic {
+  pass {
+    vertex_shader = VSDefault(vert_in);
+    pixel_shader = PSBasicMasked(vert_in);
+  }
+}
+
+float4 PSBasicLutMasked(VertData vert_in) : TARGET
+{
+  return composite_mask(PSBasicLut(vert_in), vert_in.uv);
+}
+
+technique DrawBasicLut {
+  pass {
+    vertex_shader = VSDefault(vert_in);
+    pixel_shader = PSBasicLutMasked(vert_in);
+  }
+}
+
+float4 curve_sample(float x)
+{
+  return curve_lut.Sample(source_sampler, float2((saturate(x) * 255.0 + 0.5) / 256.0, 0.5));
+}
+
+float4 grade_curves(float4 graded)
+{
+  if (graded.a <= 0.0) return graded;
+  float3 rgb = to_srgb(max(graded.rgb / graded.a, 0.0));
+  float luminance = dot(rgb, float3(0.2126, 0.7152, 0.0722));
+  float master = curve_sample(luminance).a;
+  rgb = luminance > 0.0001 ? saturate(rgb * (master / luminance)) : master.xxx;
+  float3 mapped = float3(curve_sample(rgb.r).r, curve_sample(rgb.g).g, curve_sample(rgb.b).b);
+  return float4(from_srgb(mapped) * graded.a, graded.a);
+}
+
+float4 PSBasicCurves(VertData vert_in) : TARGET
+{
+  return grade_curves(PSBasic(vert_in));
+}
+
+float4 PSBasicLutCurves(VertData vert_in) : TARGET
+{
+  return grade_curves(PSBasicLut(vert_in));
+}
+
+float4 PSBasicCurvesMasked(VertData vert_in) : TARGET
+{
+  return composite_mask(PSBasicCurves(vert_in), vert_in.uv);
+}
+
+technique DrawBasicCurves {
+  pass {
+    vertex_shader = VSDefault(vert_in);
+    pixel_shader = PSBasicCurvesMasked(vert_in);
+  }
+}
+
+float4 PSBasicLutCurvesMasked(VertData vert_in) : TARGET
+{
+  return composite_mask(PSBasicLutCurves(vert_in), vert_in.uv);
+}
+
+technique DrawBasicLutCurves {
+  pass {
+    vertex_shader = VSDefault(vert_in);
+    pixel_shader = PSBasicLutCurvesMasked(vert_in);
+  }
+}
+
+float3 hsv_to_rgb(float3 c)
+{
+  float4 K = float4(1.0, 2.0 / 3.0, 1.0 / 3.0, 3.0);
+  float3 p = abs(frac(c.xxx + K.xyz) * 6.0 - K.www);
+  return c.z * lerp(K.xxx, saturate(p - K.xxx), c.y);
+}
+
+
+float4 grade_hue(float4 color)
+{
+  if (color.a <= 0.0) return color;
+  float3 rgb = to_srgb(saturate(color.rgb / color.a));
+  float chroma = max(rgb.r, max(rgb.g, rgb.b)) - min(rgb.r, min(rgb.g, rgb.b));
+  if (chroma <= 0.02) return color;
+  float influence = smoothstep(0.02, 0.18, chroma);
+  influence *= influence;
+
+  float3 hsv = rgb_to_hsv(rgb);
+  float u = (frac(hsv.x) * 256.0 + 0.5) / 257.0;
+  float3 adjustment = hue_lut.Sample(source_sampler, float2(u, 0.5)).rgb;
+  hsv.y = saturate(hsv.y * lerp(1.0, adjustment.r * 2.0, influence));
+  hsv.x = frac(hsv.x + (adjustment.g - 0.5) * 0.5 * influence + 1.0);
+  hsv.z = saturate(hsv.z * lerp(1.0, adjustment.b * 2.0, influence));
+  return float4(from_srgb(saturate(hsv_to_rgb(hsv))) * color.a, color.a);
+}
+
+float4 PSHue(VertData vert_in) : TARGET
+{
+  return grade_hue(PSIdentity(vert_in));
+}
+
+float4 PSHueMasked(VertData vert_in) : TARGET
+{
+  return composite_mask(PSHue(vert_in), vert_in.uv);
+}
+
+technique DrawHue {
+  pass {
+    vertex_shader = VSDefault(vert_in);
+    pixel_shader = PSHueMasked(vert_in);
+  }
+}
+
+float4 PSBasicHue(VertData vert_in) : TARGET
+{
+  return grade_hue(PSBasic(vert_in));
+}
+
+float4 PSBasicHueMasked(VertData vert_in) : TARGET
+{
+  return composite_mask(PSBasicHue(vert_in), vert_in.uv);
+}
+
+technique DrawBasicHue {
+  pass {
+    vertex_shader = VSDefault(vert_in);
+    pixel_shader = PSBasicHueMasked(vert_in);
+  }
+}
+
+float4 PSBasicLutHue(VertData vert_in) : TARGET
+{
+  return grade_hue(PSBasicLut(vert_in));
+}
+
+float4 PSBasicLutHueMasked(VertData vert_in) : TARGET
+{
+  return composite_mask(PSBasicLutHue(vert_in), vert_in.uv);
+}
+
+technique DrawBasicLutHue {
+  pass {
+    vertex_shader = VSDefault(vert_in);
+    pixel_shader = PSBasicLutHueMasked(vert_in);
+  }
+}
+
+float4 PSBasicCurvesHue(VertData vert_in) : TARGET
+{
+  return grade_hue(PSBasicCurves(vert_in));
+}
+
+float4 PSBasicCurvesHueMasked(VertData vert_in) : TARGET
+{
+  return composite_mask(PSBasicCurvesHue(vert_in), vert_in.uv);
+}
+
+technique DrawBasicCurvesHue {
+  pass {
+    vertex_shader = VSDefault(vert_in);
+    pixel_shader = PSBasicCurvesHueMasked(vert_in);
+  }
+}
+
+float4 PSBasicLutCurvesHue(VertData vert_in) : TARGET
+{
+  return grade_hue(PSBasicLutCurves(vert_in));
+}
+
+float4 PSBasicLutCurvesHueMasked(VertData vert_in) : TARGET
+{
+  return composite_mask(PSBasicLutCurvesHue(vert_in), vert_in.uv);
+}
+
+technique DrawBasicLutCurvesHue {
+  pass {
+    vertex_shader = VSDefault(vert_in);
+    pixel_shader = PSBasicLutCurvesHueMasked(vert_in);
+  }
+}

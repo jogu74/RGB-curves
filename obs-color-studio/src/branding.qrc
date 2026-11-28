@@ -1,0 +1,5 @@
+<RCC>
+  <qresource prefix="/color-studio">
+    <file alias="logo.svg">branding/logo.svg</file>
+  </qresource>
+</RCC>
