@@ -1,7 +1,6 @@
-# Color Studio for OBS (working name)
+# ColorStudio 1.0 for OBS
 
-Independent Lumetri-inspired webcam grading project. This is an engineering
-prototype, not a production release or an Adobe product.
+Independent Lumetri-inspired SDR grading plugin for OBS Studio.
 
 Choose **Open Color Studio** in the filter properties. The editor shows the
 graded SDR preview while the source is being rendered. Drag the **Before/After**
@@ -78,3 +77,17 @@ See [requirements](docs/requirements.md) and [validation](docs/validation.md).
 Windows build: run scripts/build-windows.ps1 with Qt 6 Widgets available.
 Supply -DependencyRoot if the local OBS and Qt dependencies live outside the
 workspace default. The packaged files are under dist/.
+
+
+To package the Windows x64 installer, run `scripts/package-windows.ps1`
+with Inno Setup 6. The setup executable is written to `dist/`. It detects
+the installed OBS Studio directory and lets the user choose another
+directory for a portable installation. Close OBS before installing an
+update, then launch OBS and add **ColorStudio 1.0** as an effect
+filter.
+
+Run `scripts/package-windows.ps1 -Trial` to build the separate seven-day
+installer. The trial starts the first time the editor opens. Its start time
+is stored locally per Windows user. OBS sessions already open at the
+deadline keep grading until OBS restarts. Installing the full version
+preserves the filter instances, saved grades and presets.

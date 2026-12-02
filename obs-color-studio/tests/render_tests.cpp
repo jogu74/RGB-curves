@@ -11,6 +11,8 @@
 #include <QJsonDocument>
 #include <QJsonObject>
 #include <QDialog>
+#include <QDateTime>
+#include <QSettings>
 #include <QDialogButtonBox>
 #include <QDir>
 #include <QDoubleSpinBox>
@@ -1599,7 +1601,7 @@ void verify_editor(gs_color_space space)
           render_source(source.ptr, width, height), 0, label + "/commit-output");
 }
 
-void verify_reset()
+void verify_reset(bool trial)
 {
   auto *params = obs_data_create();
   obs_data_set_double(params, "exposure", 1.0);
@@ -1623,8 +1625,10 @@ void verify_reset()
       obs_property_get_type(open) != OBS_PROPERTY_BUTTON || obs_property_get_type(checkbox) != OBS_PROPERTY_BOOL)
     throw std::runtime_error("Unexpected order or types in the Color Studio filter panel");
   const auto message = QString::fromUtf8(obs_property_description(support));
-  if (!message.contains("href='https://jogu74.itch.io/'") ||
-      !message.contains("Thank you for supporting Color Studio.") || message.contains("Kind regards"))
+  if (trial ? (!message.contains("https://jogu74.itch.io/colorstudio") ||
+               !message.contains("starts when you first open ColorStudio"))
+            : (!message.contains("href='https://jogu74.itch.io/'") ||
+               !message.contains("Thank you for supporting Color Studio.") || message.contains("Kind regards")))
     throw std::runtime_error("The filter panel is missing the linked support message");
 
   QTextDocument header;
@@ -1679,6 +1683,16 @@ void verify_reset()
   logo_loop.exec();
   logo.close();
   if (!opened_from_logo) throw std::runtime_error("Clicking the logo did not open the correct Color Studio editor");
+  if (trial) {
+    auto *active = obs_source_properties(filter.ptr);
+    auto *status = obs_properties_get(active, "color_studio_support");
+    const bool shows_time = status && QString::fromUtf8(obs_property_description(status)).contains("7 days");
+    obs_properties_destroy(active);
+    QSettings state(QSettings::IniFormat, QSettings::UserScope, "Onkel J", "ColorStudio Trial");
+    if (!shows_time || state.value("startedUtc").toLongLong() <= 0)
+      throw std::runtime_error("The trial did not start or show time remaining");
+    std::cout << "CHECK trial/first open starts the seven-day period\n";
+  }
   std::cout << "CHECK filter panel/compact clickable logo, linked message and control order\n";
 
   if (obs_properties_get(properties, "basic_enabled") || obs_properties_get(properties, "reset_basic") ||
@@ -1779,7 +1793,19 @@ int main(int argc, char **argv)
   if (!qEnvironmentVariableIsSet("QT_QPA_PLATFORM")) qputenv("QT_QPA_PLATFORM", "minimal");
   QApplication::setAttribute(Qt::AA_DontUseNativeDialogs);
   QApplication app(argc, argv);
-  if (argc != 4) { std::cerr << "Usage: render-tests OBS-root plugin-dll plugin-data\n"; return 2; }
+  if (argc != 4 && argc != 5) { std::cerr << "Usage: render-tests OBS-root plugin-dll plugin-data [trial|expired-trial]\n"; return 2; }
+  const bool expired_trial = argc == 5 && std::strcmp(argv[4], "expired-trial") == 0;
+  const bool trial = expired_trial || (argc == 5 && std::strcmp(argv[4], "trial") == 0);
+  QTemporaryDir trial_settings;
+  if (trial) {
+    if (!trial_settings.isValid()) return 2;
+    QSettings::setPath(QSettings::IniFormat, QSettings::UserScope, trial_settings.path());
+    if (expired_trial) {
+      QSettings state(QSettings::IniFormat, QSettings::UserScope, "Onkel J", "ColorStudio Trial");
+      state.setValue("startedUtc", QDateTime::currentSecsSinceEpoch() - 7 * 24 * 60 * 60);
+      state.sync();
+    }
+  }
   QCoreApplication::addLibraryPath(QDir(QString::fromLocal8Bit(argv[1])).filePath("bin/64bit"));
   base_set_log_handler(log_message, nullptr);
   if (!obs_startup("en-US", nullptr, nullptr)) return 2;
@@ -1801,57 +1827,71 @@ int main(int argc, char **argv)
     if (obs_open_module(&module, argv[2], argv[3]) != MODULE_SUCCESS || !obs_init_module(module))
       throw std::runtime_error("Plugin loading failed");
     register_pattern();
-    verify_reset();
-    verify_files();
-    verify_editor(GS_CS_SRGB);
-    verify_editor(GS_CS_SRGB_16F);
-    verify_pipette_editor();
-    verify_hue_editor();
-    verify_hue_pipette();
-    verify_mask_editor();
-    verify_secondary_editor();
-    verify_vignette_editor();
+    const auto *filter_name = obs_source_get_display_name("color_studio_filter_v1");
+    if (!filter_name || std::strcmp(filter_name, "ColorStudio 1.0") != 0)
+      throw std::runtime_error("Unexpected ColorStudio filter name");
+    if (expired_trial) {
+      Source filter{obs_source_create_private("color_studio_filter_v1", "expired test", nullptr)};
+      auto *properties = obs_source_properties(filter.ptr);
+      auto *status = obs_properties_get(properties, "color_studio_support");
+      const bool expired = status && QString::fromUtf8(obs_property_description(status)).contains("trial has ended");
+      obs_properties_destroy(properties);
+      if (!expired) throw std::runtime_error("Expired trial status was missing");
+      compare(capture(256, 16, GS_CS_SRGB, 0, false),
+              capture(256, 16, GS_CS_SRGB, 1, false, false, "exposure", 1.0), 0, "trial/expired-bypass");
+    } else {
+      verify_reset(trial);
+      verify_files();
+      verify_editor(GS_CS_SRGB);
+      verify_editor(GS_CS_SRGB_16F);
+      verify_pipette_editor();
+      verify_hue_editor();
+      verify_hue_pipette();
+      verify_mask_editor();
+      verify_secondary_editor();
+      verify_vignette_editor();
 
-    for (const auto space : {GS_CS_SRGB, GS_CS_SRGB_16F, GS_CS_709_EXTENDED}) {
-      verify_basic(space);
-      verify_input_lut(space);
-      verify_curves(space);
-      verify_hue(space);
-      verify_mask(space);
-      verify_secondary(space);
-      verify_vignette(space);
-      for (const auto width : {256u, 1920u}) {
-        const uint32_t height = width == 256 ? 16 : 1080;
-        const auto original = capture(width, height, space, 0, false);
-        const int white_min = space == GS_CS_709_EXTENDED ? 100 : 250;
-        if (original[0] != 0 || original[3] != 255 || original[(width - 1) * 4] < white_min)
-          throw std::runtime_error("Empty fixture render");
-        const auto label = std::to_string(int(space)) + "/" + std::to_string(width);
-        compare(original, capture(width, height, space, 1, false), 0, label + "/bypass");
-        compare(original, capture(width, height, space, 1, true), 1, label + "/forced");
-        compare(original, capture(width, height, space, 3, true), 1, label + "/three-filters");
+      for (const auto space : {GS_CS_SRGB, GS_CS_SRGB_16F, GS_CS_709_EXTENDED}) {
+        verify_basic(space);
+        verify_input_lut(space);
+        verify_curves(space);
+        verify_hue(space);
+        verify_mask(space);
+        verify_secondary(space);
+        verify_vignette(space);
+        for (const auto width : {256u, 1920u}) {
+          const uint32_t height = width == 256 ? 16 : 1080;
+          const auto original = capture(width, height, space, 0, false);
+          const int white_min = space == GS_CS_709_EXTENDED ? 100 : 250;
+          if (original[0] != 0 || original[3] != 255 || original[(width - 1) * 4] < white_min)
+            throw std::runtime_error("Empty fixture render");
+          const auto label = std::to_string(int(space)) + "/" + std::to_string(width);
+          compare(original, capture(width, height, space, 1, false), 0, label + "/bypass");
+          compare(original, capture(width, height, space, 1, true), 1, label + "/forced");
+          compare(original, capture(width, height, space, 3, true), 1, label + "/three-filters");
 
-        auto expected_diagnostic = original;
-        if (space != GS_CS_709_EXTENDED) {
-          for (size_t i = 0; i < expected_diagnostic.size(); i += 4) {
-            std::swap(expected_diagnostic[i], expected_diagnostic[i + 2]);
+          auto expected_diagnostic = original;
+          if (space != GS_CS_709_EXTENDED) {
+            for (size_t i = 0; i < expected_diagnostic.size(); i += 4) {
+              std::swap(expected_diagnostic[i], expected_diagnostic[i + 2]);
+            }
+            if (expected_diagnostic == original)
+              throw std::runtime_error("Fixture cannot distinguish the diagnostic pass");
           }
-          if (expected_diagnostic == original)
-            throw std::runtime_error("Fixture cannot distinguish the diagnostic pass");
-        }
-        compare(expected_diagnostic, capture(width, height, space, 1, true, true),
-                space == GS_CS_709_EXTENDED ? 0 : 1, label + "/diagnostic");
+          compare(expected_diagnostic, capture(width, height, space, 1, true, true),
+                  space == GS_CS_709_EXTENDED ? 0 : 1, label + "/diagnostic");
 
-        if (width == 1920 && space == GS_CS_SRGB) {
-          const auto one_stop = capture(width, height, space, 1, false, false, "exposure", 1.0);
-          const auto half_stops = capture(width, height, space, 2, false, false, "exposure", 0.5);
-          if (one_stop == original) throw std::runtime_error("1080p grading unexpectedly bypassed");
-          compare(one_stop, half_stops, 2, label + "/stacked-exposure");
+          if (width == 1920 && space == GS_CS_SRGB) {
+            const auto one_stop = capture(width, height, space, 1, false, false, "exposure", 1.0);
+            const auto half_stops = capture(width, height, space, 2, false, false, "exposure", 0.5);
+            if (one_stop == original) throw std::runtime_error("1080p grading unexpectedly bypassed");
+            compare(one_stop, half_stops, 2, label + "/stacked-exposure");
+          }
         }
       }
+      obs_wait_for_destroy_queue();
+      if (errors.load()) throw std::runtime_error("OBS reported errors during rendering");
     }
-    obs_wait_for_destroy_queue();
-    if (errors.load()) throw std::runtime_error("OBS reported errors during rendering");
     std::cout << "PASS: Basic Correction, Input LUT, Curves, HSL Secondary, masks, presets and SDR editing\n";
   } catch (const std::exception &error) {
     std::cerr << "FAIL: " << error.what() << '\n';

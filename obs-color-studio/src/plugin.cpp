@@ -3,6 +3,11 @@
 
 #include <QApplication>
 #include <QDesktopServices>
+#ifdef COLOR_STUDIO_TRIAL
+#include <QDateTime>
+#include <QMessageBox>
+#include <QSettings>
+#endif
 #include <QJsonDocument>
 #include <QThread>
 #include <QTimer>
@@ -167,6 +172,74 @@ void update(void *data, obs_data_t *settings)
   filter->settings = snapshot;
 }
 
+#ifdef COLOR_STUDIO_TRIAL
+constexpr qint64 trial_duration = 7 * 24 * 60 * 60;
+constexpr auto trial_start_key = "startedUtc";
+constexpr auto trial_shop = "<a href='https://jogu74.itch.io/colorstudio'>Get the full version on itch.io</a>";
+enum class TrialState { Ready, Active, Expired, Unavailable };
+std::atomic<TrialState> trial_state{TrialState::Ready};
+std::atomic<qint64> trial_deadline{0};
+
+void read_trial(bool start)
+{
+  QSettings record(QSettings::IniFormat, QSettings::UserScope, "Onkel J", "ColorStudio Trial");
+  record.setFallbacksEnabled(false);
+  record.sync();
+  const auto now = QDateTime::currentSecsSinceEpoch();
+  if (record.status() != QSettings::NoError) {
+    trial_state.store(TrialState::Unavailable);
+    return;
+  }
+  if (!record.contains(trial_start_key)) {
+    if (!start) return;
+    record.setValue(trial_start_key, now);
+    record.sync();
+  }
+
+  bool valid = false;
+  const auto started = record.value(trial_start_key).toLongLong(&valid);
+  if (!valid || started <= 0 || record.status() != QSettings::NoError || started > now) {
+    trial_state.store(TrialState::Unavailable);
+    return;
+  }
+  trial_deadline.store(started + trial_duration);
+  trial_state.store(now - started < trial_duration ? TrialState::Active : TrialState::Expired);
+}
+
+QString trial_status()
+{
+  QString message;
+  switch (trial_state.load()) {
+  case TrialState::Ready:
+    message = "Your free 7-day trial starts when you first open ColorStudio.";
+    break;
+  case TrialState::Active: {
+    constexpr qint64 hour = 3600;
+    constexpr qint64 day = 24 * hour;
+    const auto remaining = trial_deadline.load() - QDateTime::currentSecsSinceEpoch();
+    if (remaining <= 0)
+      message = "Your trial has ended. Grading remains active until you restart OBS.";
+    else if (remaining >= day)
+      message = remaining == day ? "1 day left in your free trial."
+                                 : QString("%1 days left in your free trial.").arg((remaining + day - 1) / day);
+    else if (remaining >= hour)
+      message = remaining == hour ? "1 hour left in your free trial."
+                                  : QString("%1 hours left in your free trial.").arg((remaining + hour - 1) / hour);
+    else
+      message = "Less than 1 hour left in your free trial.";
+    break;
+  }
+  case TrialState::Expired:
+    message = "Your 7-day trial has ended. Install the full version to continue with your saved settings.";
+    break;
+  case TrialState::Unavailable:
+    message = "ColorStudio could not verify the trial. Check your Windows date and time and restart OBS.";
+    break;
+  }
+  return QString("<p style='margin:0'>%1<br>%2</p>").arg(message, trial_shop);
+}
+#endif
+
 bool open_editor(obs_properties_t *, obs_property_t *, void *data)
 {
   auto *app = qobject_cast<QApplication *>(QCoreApplication::instance());
@@ -176,6 +249,16 @@ bool open_editor(obs_properties_t *, obs_property_t *, void *data)
   const std::unique_ptr<obs_source_t, decltype(&obs_source_release)> source(
     obs_source_get_ref(filter->source), obs_source_release);
   if (!source) return false;
+#ifdef COLOR_STUDIO_TRIAL
+  if (trial_state.load() == TrialState::Ready) {
+    read_trial(true);
+    obs_source_update_properties(source.get());
+  }
+  if (trial_state.load() != TrialState::Active) {
+    QMessageBox::information(app->activeWindow(), "ColorStudio Trial", trial_status());
+    return false;
+  }
+#endif
   std::shared_ptr<const CubeLut> cached;
   {
     const std::lock_guard lock(filter->settings_mutex);
@@ -255,6 +338,9 @@ bool open_editor(obs_properties_t *, obs_property_t *, void *data)
     if (save) filter->settings.basic = dialog.settings();
     filter->draft.reset();
   }
+#ifdef COLOR_STUDIO_TRIAL
+  obs_source_update_properties(source.get());
+#endif
   return save;
 }
 
@@ -631,6 +717,12 @@ bool upload_hue(Filter *filter, const std::shared_ptr<const HueCurveSet> &curves
 void render(void *data, gs_effect_t *)
 {
   auto *filter = static_cast<Filter *>(data);
+#ifdef COLOR_STUDIO_TRIAL
+  if (trial_state.load() != TrialState::Active) {
+    obs_source_skip_video_filter(filter->source);
+    return;
+  }
+#endif
   Settings snapshot;
   {
     const std::lock_guard lock(filter->settings_mutex);
@@ -738,6 +830,9 @@ MODULE_EXPORT const char *obs_module_description(void)
 
 bool obs_module_load(void)
 {
+#ifdef COLOR_STUDIO_TRIAL
+  read_trial(false);
+#endif
   if (auto *app = qobject_cast<QApplication *>(QCoreApplication::instance())) {
     branding_links = std::make_unique<BrandingLinkHandler>();
     branding_links->moveToThread(app->thread());
@@ -747,7 +842,7 @@ bool obs_module_load(void)
   info.id = "color_studio_filter_v1";
   info.type = OBS_SOURCE_TYPE_FILTER;
   info.output_flags = OBS_SOURCE_VIDEO | OBS_SOURCE_SRGB;
-  info.get_name = [](void *) { return "Color Studio (Prototype)"; };
+  info.get_name = [](void *) { return "ColorStudio " COLOR_STUDIO_VERSION; };
   info.create = create;
   info.destroy = destroy;
   info.update = update;
@@ -772,16 +867,21 @@ bool obs_module_load(void)
     }
     const auto header = QString("<p align='center' style='margin:0'>%1</p>").arg(logo).toUtf8();
     obs_properties_add_text(props, "color_studio_branding", header.constData(), OBS_TEXT_INFO);
+#ifdef COLOR_STUDIO_TRIAL
+    const auto status = trial_status().toUtf8();
+    obs_properties_add_text(props, "color_studio_support", status.constData(), OBS_TEXT_INFO);
+#else
     obs_properties_add_text(props, "color_studio_support",
       "<p style='margin:0'>Thank you for supporting Color Studio. If you find bugs or have ideas for how to improve "
       "this plugin, leave a comment at <a href='https://jogu74.itch.io/'>https://jogu74.itch.io/</a></p>",
       OBS_TEXT_INFO);
+#endif
     obs_properties_add_button(props, "open_editor", "Open Color Studio", open_editor);
     obs_properties_add_bool(props, "force_pass", "Force GPU pass (diagnostic)");
     return props;
   };
   obs_register_source(&info);
-  blog(LOG_INFO, "[color-studio] Prototype 0.1.0 loaded");
+  blog(LOG_INFO, "[color-studio] ColorStudio " COLOR_STUDIO_VERSION " loaded");
   return true;
 }
 
